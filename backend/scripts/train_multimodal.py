@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
+from PIL import Image
 from sklearn.metrics import (
     balanced_accuracy_score,
     f1_score,
@@ -133,8 +134,10 @@ def _resolve_feature_record_from_video(record: Dict[str, Any], manifest_path: Pa
         (manifest_path.parents[1] / 'features' / manifest_path.parent.name).resolve(),
     ]
     feature_root = next((root for root in feature_roots if root.exists()), feature_roots[0])
+    visual_array = feature_root / f'{stem}_visual.npy'
+    visual_frames = feature_root / f'{stem}_frames'
     candidate = {
-        'visual': feature_root / f'{stem}_visual.npy',
+        'visual': visual_array if visual_array.exists() or not visual_frames.is_dir() else visual_frames,
         'rppg': feature_root / f'{stem}_rppg.npy',
     }
     if include_audio_lip:
@@ -201,6 +204,24 @@ class FeatureManifest(Dataset):
                     path = (self.path.parent / path).resolve()
                 if not path.exists():
                     raise FileNotFoundError(f'{name} features missing for record {index}: {path}')
+                if name == 'visual' and path.is_dir():
+                    frame_paths = sorted(path.glob('frame_*.jpg'))
+                    if not frame_paths:
+                        raise ValueError(f'No JPEG visual frames found for record {index}: {path}')
+                    frames = []
+                    mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
+                    std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+                    for frame_path in frame_paths:
+                        with Image.open(frame_path) as image:
+                            pixels = np.asarray(image.convert('RGB'), dtype=np.uint8).copy()
+                        if pixels.shape != (224, 224, 3):
+                            raise ValueError(
+                                f'Expected 224x224 RGB crop in {frame_path}, got {pixels.shape}'
+                            )
+                        frame = torch.from_numpy(pixels).permute(2, 0, 1).float().div_(255.0)
+                        frames.append((frame - mean) / std)
+                    arrays[name] = torch.stack(frames)
+                    continue
                 value = np.load(path, allow_pickle=False)
             elif value is None:
                 raise KeyError(f'Record {index} is missing {name}')

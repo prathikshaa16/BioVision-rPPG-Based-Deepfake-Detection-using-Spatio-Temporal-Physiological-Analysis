@@ -65,7 +65,13 @@ class FaceProcessor:
             return int_boxes, prob_list
         else:
             gray = cv2.cvtColor(det_frame, cv2.COLOR_BGR2GRAY)
-            faces = self.detector.detectMultiScale(gray, scaleFactor=1.2, minNeighbors=4, minSize=(30, 30))
+            min_face_dim = max(1, int(round(30 * scale)))
+            faces = self.detector.detectMultiScale(
+                gray,
+                scaleFactor=1.2,
+                minNeighbors=4,
+                minSize=(min_face_dim, min_face_dim),
+            )
             if len(faces) == 0:
                 return [], None
             boxes = [

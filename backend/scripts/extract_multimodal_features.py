@@ -92,7 +92,15 @@ def extract_mouth(frames, boxes, steps: int, model_path: Path) -> np.ndarray:
     return np.asarray(observations, dtype=np.float32).reshape(steps, 40)
 
 
-def extract_record(record, output_dir: Path, face_processor: FaceProcessor, device: str, landmark_model: Path, mode: str):
+def extract_record(
+    record,
+    output_dir: Path,
+    face_processor: FaceProcessor,
+    device: str,
+    landmark_model: Path,
+    mode: str,
+    visual_format: str = 'npy',
+):
     video = Path(record['video'])
     meta = validate_video(str(video))
     steps = 32
@@ -108,16 +116,24 @@ def extract_record(record, output_dir: Path, face_processor: FaceProcessor, devi
             raise ValueError('Face missing from selected visual sequence')
         box = max(detected, key=lambda item: (item[2] - item[0]) * (item[3] - item[1]))
         largest = face_processor.crop_face_box(frame, box)
-        crops.append(face_processor.preprocess_pil(largest).numpy())
+        crops.append(largest)
         boxes.append(box)
-    visual = np.stack(crops).astype(np.float32)
     rppg = run_rppg_analysis(str(video), meta, device=device)
     if rppg['status'] != 'AVAILABLE' or not rppg.get('filtered_signal'):
         raise ValueError('Reliable CHROM-rPPG signal unavailable')
     pulse = np.asarray(rppg['filtered_signal']['amplitude'], dtype=np.float32)
     stem = str(Path(record['relative_video']).with_suffix('')).replace('\\', '_').replace('/', '_')
     paths = {}
-    arrays = [('visual', visual), ('rppg', pulse)]
+    arrays = [('rppg', pulse)]
+    if visual_format == 'jpeg':
+        frames_dir = output_dir / f'{stem}_frames'
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        for index, crop in enumerate(crops):
+            crop.save(frames_dir / f'frame_{index:03d}.jpg', format='JPEG', quality=95, optimize=True)
+        paths['visual'] = str(frames_dir)
+    else:
+        visual = np.stack([face_processor.preprocess_pil(crop).numpy() for crop in crops]).astype(np.float32)
+        arrays.insert(0, ('visual', visual))
     if mode == 'full':
         arrays.extend([
             ('mfcc', extract_mfcc(extract_audio(video), 16000, steps)),
@@ -138,6 +154,8 @@ def main():
     parser.add_argument('--limit', type=int, default=0)
     parser.add_argument('--face-landmarker-model', type=Path, required=True)
     parser.add_argument('--mode', choices=('full', 'visual-rppg'), default='full')
+    parser.add_argument('--visual-format', choices=('npy', 'jpeg'), default='npy',
+                        help='Store normalized crops as .npy or compact JPEG frames for end-to-end training')
     parser.add_argument('--resume', action='store_true', help='Continue from an existing output manifest')
     args = parser.parse_args()
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -162,7 +180,10 @@ def main():
             continue
         print(f'[{index}/{len(records)}] {record["relative_video"]}', flush=True)
         try:
-            extracted = extract_record(record, args.output_dir, face_processor, device, args.face_landmarker_model, args.mode)
+            extracted = extract_record(
+                record, args.output_dir, face_processor, device, args.face_landmarker_model,
+                args.mode, visual_format=args.visual_format,
+            )
             output_records.append(extracted)
             with output_manifest.open('a', encoding='utf-8') as stream:
                 stream.write(json.dumps(extracted) + '\n')

@@ -1,9 +1,14 @@
 """Regression tests for rPPG temporal padding invariance in multimodal BioVision models."""
 
 from pathlib import Path
+import json
+import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
+import numpy as np
 import torch
+from PIL import Image
 
 from backend.app.face_processor import FaceProcessor
 from backend.app.multimodal_model import (
@@ -15,7 +20,10 @@ from backend.scripts.train_multimodal import (
     build_optimizer_param_groups,
     collate,
     compute_class_stats,
+    FeatureManifest,
 )
+from backend.scripts.evaluate_multimodal import CachedFeatureManifest, infer_model_kind
+from backend.scripts.extract_multimodal_features import extract_record
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -99,8 +107,6 @@ class TestMultimodalPaddingInvariance(unittest.TestCase):
         self.assertAlmostEqual(single_logit, legacy_logit, places=5)
 
     def test_training_balance_differential_lr_and_crop_helper(self):
-        import numpy as np
-
         records = [{'label': 1}] * 8 + [{'label': 0}] * 2
         pos_weight, focal_alpha = compute_class_stats(records)
         self.assertAlmostEqual(pos_weight, 0.25, places=6)
@@ -121,6 +127,99 @@ class TestMultimodalPaddingInvariance(unittest.TestCase):
         frame = np.zeros((300, 300, 3), dtype=np.uint8)
         crop = fp.crop_face_box(frame, (50, 50, 150, 150))
         self.assertEqual(crop.size, (224, 224))
+
+    def test_feature_manifest_loads_and_normalizes_jpeg_frame_sequences(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            root = Path(temporary_dir)
+            frames_dir = root / 'clip_frames'
+            frames_dir.mkdir()
+            pixels = np.full((224, 224, 3), (120, 64, 200), dtype=np.uint8)
+            for index in range(2):
+                Image.fromarray(pixels).save(frames_dir / f'frame_{index:03d}.jpg', quality=95)
+            rppg_path = root / 'clip_rppg.npy'
+            np.save(rppg_path, np.linspace(-1, 1, 30, dtype=np.float32))
+            manifest_path = root / 'train.jsonl'
+            manifest_path.write_text(json.dumps({
+                'visual': str(frames_dir),
+                'rppg': str(rppg_path),
+                'label': 1,
+            }) + '\n', encoding='utf-8')
+
+            sample = FeatureManifest(str(manifest_path), include_audio_lip=False)[0]
+
+        self.assertEqual(tuple(sample['visual'].shape), (2, 3, 224, 224))
+        self.assertEqual(tuple(sample['rppg'].shape), (30,))
+        self.assertEqual(sample['length'].item(), 2)
+        self.assertTrue(torch.isfinite(sample['visual']).all())
+        self.assertAlmostEqual(sample['visual'][0, 0, 112, 112].item(), (120 / 255 - 0.485) / 0.229, delta=0.1)
+
+    def test_feature_extractor_writes_jpeg_frame_sequence(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            root = Path(temporary_dir)
+            face_processor = Mock()
+            face_processor.detect_faces.return_value = ([(10, 10, 100, 100)], None)
+            face_processor.crop_face_box.return_value = Image.new('RGB', (224, 224), (100, 150, 200))
+            frames = [np.zeros((224, 224, 3), dtype=np.uint8) for _ in range(32)]
+            rppg_result = {
+                'status': 'AVAILABLE',
+                'filtered_signal': {'amplitude': np.linspace(-1, 1, 240, dtype=np.float32)},
+            }
+            with patch('backend.scripts.extract_multimodal_features.validate_video', return_value={'frame_count': 32}), \
+                 patch('backend.scripts.extract_multimodal_features.sample_frame_indices', return_value=list(range(32))), \
+                 patch('backend.scripts.extract_multimodal_features.read_frames_by_indices', return_value=frames), \
+                 patch('backend.scripts.extract_multimodal_features.run_rppg_analysis', return_value=rppg_result):
+                record = extract_record(
+                    {
+                        'video': 'sample.mp4',
+                        'relative_video': 'sample.mp4',
+                        'label': 1,
+                    },
+                    root,
+                    face_processor,
+                    'cpu',
+                    root / 'unused.task',
+                    'visual-rppg',
+                    visual_format='jpeg',
+                )
+
+            frame_paths = list(Path(record['visual']).glob('frame_*.jpg'))
+            self.assertEqual(len(frame_paths), 32)
+            self.assertTrue(Path(record['rppg']).is_file())
+            manifest_path = root / 'train.jsonl'
+            manifest_path.write_text(json.dumps(record) + '\n', encoding='utf-8')
+            self.assertEqual(tuple(FeatureManifest(str(manifest_path), include_audio_lip=False)[0]['visual'].shape), (32, 3, 224, 224))
+
+    def test_face_detector_minimum_size_scales_with_detection_image(self):
+        fp = FaceProcessor(device='cpu')
+        fp._use_mtcnn = False
+        fp.detector = Mock()
+        fp.detector.detectMultiScale.return_value = np.asarray([[10, 20, 30, 40]])
+
+        boxes, _ = fp.detect_faces(np.zeros((1080, 1920, 3), dtype=np.uint8))
+
+        self.assertEqual(fp.detector.detectMultiScale.call_args.kwargs['minSize'], (10, 10))
+        self.assertEqual(boxes, [(30, 60, 120, 180)])
+
+    def test_cached_evaluation_manifest_validates_single_video_features(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            cache_path = Path(temporary_dir) / 'test.pt'
+            torch.save({
+                'records': [{
+                    'visual_features': torch.zeros(32, 1792),
+                    'rppg': torch.zeros(240),
+                    'label': 1,
+                    'source_video': 'sample.mp4',
+                }]
+            }, cache_path)
+
+            dataset = CachedFeatureManifest(str(cache_path))
+            sample = dataset[0]
+
+        self.assertEqual(tuple(sample['visual_features'].shape), (32, 1792))
+        self.assertEqual(tuple(sample['rppg'].shape), (240,))
+        self.assertEqual(sample['labels'].item(), 1.0)
+        self.assertEqual(infer_model_kind({'architecture': 'BioVisionMultiHarmonic'}, 'auto'), 'multi-harmonic')
+        self.assertEqual(infer_model_kind({'model_states': [{}]}, 'auto'), 'ensemble')
 
 
 if __name__ == '__main__':
