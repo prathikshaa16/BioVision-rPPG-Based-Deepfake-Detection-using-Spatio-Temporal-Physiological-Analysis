@@ -6,7 +6,7 @@ The model returns a single fake logit and preserves the 256 + 64 + 128 = 448
 branch interface described in the paper.
 """
 
-from typing import Dict
+from typing import Dict, Optional
 import math
 
 import torch
@@ -15,9 +15,10 @@ from torchvision import models
 
 
 class VisualTemporalBranch(nn.Module):
-    def __init__(self, hidden_size: int = 256):
+    def __init__(self, hidden_size: int = 256, pretrained: bool = False):
         super().__init__()
-        backbone = models.efficientnet_b4(weights=None)
+        weights = models.EfficientNet_B4_Weights.DEFAULT if pretrained else None
+        backbone = models.efficientnet_b4(weights=weights)
         self.encoder = backbone.features
         self.pool = nn.AdaptiveAvgPool2d(1)
         self.temporal = nn.LSTM(
@@ -53,10 +54,19 @@ class RppgBranch(nn.Module):
         )
         self.projection = nn.Sequential(nn.Flatten(), nn.Linear(64, 64), nn.Dropout(0.20))
 
-    def forward(self, rppg: torch.Tensor) -> torch.Tensor:
+    def forward(self, rppg: torch.Tensor, rppg_lengths: Optional[torch.Tensor] = None) -> torch.Tensor:
         if rppg.ndim == 2:
             rppg = rppg.unsqueeze(1)
-        return self.projection(self.encoder(rppg))
+        if rppg_lengths is None:
+            return self.projection(self.encoder(rppg))
+        steps = rppg.shape[-1]
+        rppg_lengths = rppg_lengths.to(device=rppg.device)
+        mask = (torch.arange(steps, device=rppg.device).unsqueeze(0) < rppg_lengths.unsqueeze(1)).unsqueeze(1).to(rppg.dtype)
+        encoded = self.encoder[:3](rppg * mask) * mask
+        encoded = self.encoder[3:6](encoded) * mask
+        counts = rppg_lengths.clamp(min=1).view(-1, 1, 1).to(encoded.dtype)
+        pooled = encoded.sum(dim=-1, keepdim=True) / counts
+        return self.projection(pooled)
 
 
 class AudioLipBranch(nn.Module):
@@ -82,9 +92,9 @@ class AudioLipBranch(nn.Module):
 class BioVisionMultimodalModel(nn.Module):
     """EfficientNet-B4-LSTM + learned CHROM + audio-lip fusion classifier."""
 
-    def __init__(self):
+    def __init__(self, pretrained_backbone: bool = False):
         super().__init__()
-        self.visual_temporal = VisualTemporalBranch()
+        self.visual_temporal = VisualTemporalBranch(pretrained=pretrained_backbone)
         self.rppg = RppgBranch()
         self.audio_lip = AudioLipBranch()
         self.visual_norm = nn.LayerNorm(256)
@@ -107,9 +117,10 @@ class BioVisionMultimodalModel(nn.Module):
         mfcc: torch.Tensor,
         mouth: torch.Tensor,
         lengths: torch.Tensor,
+        rppg_lengths: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         visual_features = self.visual_norm(self.visual_temporal(visual, lengths))
-        rppg_features = self.rppg_norm(self.rppg(rppg))
+        rppg_features = self.rppg_norm(self.rppg(rppg, rppg_lengths=rppg_lengths))
         audio_lip_features = self.audio_lip_norm(self.audio_lip(mfcc, mouth, lengths))
         fused = torch.cat((visual_features, rppg_features, audio_lip_features), dim=-1)
         return self.classifier(fused).squeeze(-1)
@@ -117,9 +128,9 @@ class BioVisionMultimodalModel(nn.Module):
 class BioVisionVisualRppgModel(nn.Module):
     """Audio-free fallback for datasets whose videos contain no audio stream."""
 
-    def __init__(self):
+    def __init__(self, pretrained_backbone: bool = False):
         super().__init__()
-        self.visual_temporal = VisualTemporalBranch()
+        self.visual_temporal = VisualTemporalBranch(pretrained=pretrained_backbone)
         self.rppg = RppgBranch()
         self.visual_norm = nn.LayerNorm(256)
         self.rppg_norm = nn.LayerNorm(64)
@@ -133,9 +144,9 @@ class BioVisionVisualRppgModel(nn.Module):
             nn.Linear(64, 1),
         )
 
-    def forward(self, visual, rppg, lengths):
+    def forward(self, visual, rppg, lengths, rppg_lengths: Optional[torch.Tensor] = None):
         visual_features = self.visual_norm(self.visual_temporal(visual, lengths))
-        rppg_features = self.rppg_norm(self.rppg(rppg))
+        rppg_features = self.rppg_norm(self.rppg(rppg, rppg_lengths=rppg_lengths))
         return self.classifier(torch.cat((visual_features, rppg_features), dim=-1)).squeeze(-1)
 
 
@@ -440,11 +451,12 @@ class BioVisionEnsemble(nn.Module):
         return torch.log(probs / (1.0 - probs))
 
 
-def build_biovision_multimodal_model() -> BioVisionMultimodalModel:
-    return BioVisionMultimodalModel()
+def build_biovision_multimodal_model(pretrained_backbone: bool = False) -> BioVisionMultimodalModel:
+    return BioVisionMultimodalModel(pretrained_backbone=pretrained_backbone)
 
-def build_biovision_visual_rppg_model() -> BioVisionVisualRppgModel:
-    return BioVisionVisualRppgModel()
+
+def build_biovision_visual_rppg_model(pretrained_backbone: bool = False) -> BioVisionVisualRppgModel:
+    return BioVisionVisualRppgModel(pretrained_backbone=pretrained_backbone)
 
 
 def build_cached_biovision_visual_rppg_model() -> CachedBioVisionVisualRppg:

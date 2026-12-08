@@ -107,10 +107,7 @@ def extract_record(record, output_dir: Path, face_processor: FaceProcessor, devi
         if not detected:
             raise ValueError('Face missing from selected visual sequence')
         box = max(detected, key=lambda item: (item[2] - item[0]) * (item[3] - item[1]))
-        cropped = face_processor.detect_and_crop(frame)
-        if not cropped:
-            raise ValueError('Face crop could not be produced')
-        largest = max(cropped, key=lambda item: item.size[0] * item.size[1])
+        largest = face_processor.crop_face_box(frame, box)
         crops.append(face_processor.preprocess_pil(largest).numpy())
         boxes.append(box)
     visual = np.stack(crops).astype(np.float32)

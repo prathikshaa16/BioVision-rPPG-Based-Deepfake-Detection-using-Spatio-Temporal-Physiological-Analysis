@@ -14,7 +14,7 @@ import json
 import random
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -26,7 +26,7 @@ from sklearn.metrics import (
     roc_auc_score,
 )
 from torch import nn
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from backend.app.multimodal_model import build_biovision_multimodal_model, build_biovision_visual_rppg_model
 
@@ -143,7 +143,12 @@ def _resolve_feature_record_from_video(record: Dict[str, Any], manifest_path: Pa
     for name, path in candidate.items():
         if not path.exists():
             raise FileNotFoundError(f'Missing extracted feature array for {relative_video}: {path}')
-    resolved = {'visual': str(candidate['visual']), 'rppg': str(candidate['rppg']), 'label': int(record['label'])}
+    resolved = {
+        'visual': str(candidate['visual']),
+        'rppg': str(candidate['rppg']),
+        'label': int(record['label']),
+        'source_video': str(relative_video),
+    }
     if include_audio_lip:
         resolved.update({'mfcc': str(candidate['mfcc']), 'mouth': str(candidate['mouth'])})
     return resolved
@@ -218,6 +223,7 @@ def collate(batch: List[Dict[str, torch.Tensor]], include_audio_lip: bool = True
     mouth = torch.zeros(len(batch), max_steps, 40) if include_audio_lip else None
     rppg = torch.zeros(len(batch), max_rppg)
     lengths = torch.stack([item['length'] for item in batch])
+    rppg_lengths = torch.tensor([item['rppg'].shape[0] for item in batch], dtype=torch.long)
     labels = torch.stack([item['label'] for item in batch])
     for row, item in enumerate(batch):
         steps = item['length'].item()
@@ -226,13 +232,13 @@ def collate(batch: List[Dict[str, torch.Tensor]], include_audio_lip: bool = True
         if include_audio_lip:
             mfcc[row, :steps] = item['mfcc']
             mouth[row, :steps] = item['mouth']
-    result = {'visual': visual, 'rppg': rppg, 'lengths': lengths, 'labels': labels}
+    result = {'visual': visual, 'rppg': rppg, 'lengths': lengths, 'rppg_lengths': rppg_lengths, 'labels': labels}
     if include_audio_lip:
         result.update({'mfcc': mfcc, 'mouth': mouth})
     return result
 
 
-def focal_loss(logits: torch.Tensor, labels: torch.Tensor, alpha: float = 0.75, gamma: float = 2.0):
+def focal_loss(logits: torch.Tensor, labels: torch.Tensor, alpha: float = 0.5, gamma: float = 2.0):
     probs = torch.sigmoid(logits)
     probs = torch.clamp(probs, 1e-6, 1.0 - 1e-6)
     ce = nn.functional.binary_cross_entropy_with_logits(logits, labels, reduction='none')
@@ -241,17 +247,44 @@ def focal_loss(logits: torch.Tensor, labels: torch.Tensor, alpha: float = 0.75, 
     return (alpha_t * (1.0 - p_t) ** gamma * ce).mean()
 
 
+def compute_class_stats(records: List[Dict[str, Any]]) -> Tuple[float, float]:
+    positives = sum(int(float(record['label'])) for record in records)
+    negatives = len(records) - positives
+    pos_weight = (negatives / positives) if positives > 0 and negatives > 0 else 1.0
+    focal_alpha = (negatives / len(records)) if positives > 0 and negatives > 0 else 0.5
+    return pos_weight, focal_alpha
+
+
+def build_balanced_sampler(records: List[Dict[str, Any]]) -> WeightedRandomSampler | None:
+    labels = np.asarray([int(float(record['label'])) for record in records], dtype=np.int64)
+    counts = np.bincount(labels, minlength=2)
+    if counts[0] == 0 or counts[1] == 0:
+        return None
+    weights = np.asarray([1.0 / counts[y] for y in labels], dtype=np.float64)
+    return WeightedRandomSampler(torch.as_tensor(weights, dtype=torch.double), len(weights), replacement=True)
+
+
+def build_optimizer_param_groups(model: nn.Module, base_lr: float, backbone_lr_scale: float) -> List[Dict[str, Any]]:
+    backbone = getattr(getattr(model, 'visual_temporal', None), 'encoder', None)
+    if backbone is None or backbone_lr_scale >= 1.0:
+        return [{'params': list(model.parameters()), 'lr': base_lr}]
+    backbone_ids = {id(param) for param in backbone.parameters()}
+    backbone_params = [param for param in model.parameters() if id(param) in backbone_ids]
+    head_params = [param for param in model.parameters() if id(param) not in backbone_ids]
+    return [
+        {'params': backbone_params, 'lr': base_lr * backbone_lr_scale},
+        {'params': head_params, 'lr': base_lr},
+    ]
+
+
 def compute_pos_weight(train_manifest: str, include_audio_lip: bool) -> float:
     path = Path(train_manifest).resolve()
     if path.suffix.lower() in {'.pt', '.pth'}:
         records = _load_cached_records(path, include_audio_lip=include_audio_lip)
     else:
         records = FeatureManifest(str(path), include_audio_lip=include_audio_lip).records
-    positives = sum(int(float(record['label'])) for record in records)
-    negatives = len(records) - positives
-    if positives == 0 or negatives == 0:
-        return 1.0
-    return negatives / positives
+    pos_weight, _ = compute_class_stats(records)
+    return pos_weight
 
 
 def augment_visual_batch(visual: torch.Tensor):
@@ -294,10 +327,11 @@ def classification_metrics(labels, probabilities, threshold=0.5):
     }
 
 
-def run_epoch(model, loader, optimizer, device, pos_weight=None, use_focal=False):
+def run_epoch(model, loader, optimizer, device, pos_weight=None, use_focal=False, focal_alpha=0.5, scaler=None, use_amp=False):
     training = optimizer is not None
     model.train(training)
     criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+    amp_enabled = bool(use_amp and device.type == 'cuda')
     total_loss = 0.0
     total = 0
     correct = 0
@@ -309,16 +343,24 @@ def run_epoch(model, loader, optimizer, device, pos_weight=None, use_focal=False
         if training and 'visual' in inputs:
             inputs['visual'] = augment_visual_batch(inputs['visual'])
         with torch.set_grad_enabled(training):
-            logits = model(**inputs)
-            if use_focal:
-                loss = focal_loss(logits, labels)
-            else:
-                loss = criterion(logits, labels)
+            with torch.amp.autocast('cuda', enabled=amp_enabled):
+                logits = model(**inputs)
+                if use_focal:
+                    loss = focal_loss(logits, labels, alpha=focal_alpha)
+                else:
+                    loss = criterion(logits, labels)
             if training:
                 optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                optimizer.step()
+                if scaler is not None and amp_enabled:
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    optimizer.step()
         total_loss += loss.item() * labels.numel()
         preds = (torch.sigmoid(logits) >= 0.5).float()
         correct += (preds == labels).sum().item()
@@ -336,8 +378,14 @@ def main():
     parser.add_argument('--epochs', type=int, default=30)
     parser.add_argument('--batch-size', type=int, default=8)
     parser.add_argument('--lr', type=float, default=1e-4)
+    parser.add_argument('--backbone-lr-scale', type=float, default=0.2)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--mode', choices=('full', 'visual-rppg'), default='full')
+    parser.add_argument('--pretrained-backbone', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--balanced-sampler', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--loss', choices=('focal', 'bce'), default='focal')
+    parser.add_argument('--select-metric', choices=('combined', 'roc_auc', 'balanced_accuracy'), default='combined')
+    parser.add_argument('--amp', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--history', default=None, help='JSON path for epoch metrics and run metadata')
     args = parser.parse_args()
 
@@ -346,12 +394,35 @@ def main():
     torch.manual_seed(args.seed)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     include_audio_lip = args.mode == 'full'
-    train_loader = DataLoader(FeatureManifest(args.train_manifest, include_audio_lip), batch_size=args.batch_size, shuffle=True, collate_fn=lambda batch: collate(batch, include_audio_lip))
-    val_loader = DataLoader(FeatureManifest(args.val_manifest, include_audio_lip), batch_size=args.batch_size, shuffle=False, collate_fn=lambda batch: collate(batch, include_audio_lip))
-    model = (build_biovision_multimodal_model() if include_audio_lip else build_biovision_visual_rppg_model()).to(device)
-    pos_weight = torch.tensor([compute_pos_weight(args.train_manifest, include_audio_lip)], device=device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    train_dataset = FeatureManifest(args.train_manifest, include_audio_lip)
+    val_dataset = FeatureManifest(args.val_manifest, include_audio_lip)
+    sampler = build_balanced_sampler(train_dataset.records) if args.balanced_sampler else None
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=args.batch_size,
+        sampler=sampler,
+        shuffle=(sampler is None),
+        collate_fn=lambda batch: collate(batch, include_audio_lip),
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        collate_fn=lambda batch: collate(batch, include_audio_lip),
+    )
+    model = (
+        build_biovision_multimodal_model(pretrained_backbone=args.pretrained_backbone)
+        if include_audio_lip
+        else build_biovision_visual_rppg_model(pretrained_backbone=args.pretrained_backbone)
+    ).to(device)
+    raw_pos_weight, raw_focal_alpha = compute_class_stats(train_dataset.records)
+    pos_weight = torch.tensor([1.0 if sampler is not None else raw_pos_weight], device=device)
+    focal_alpha = 0.5 if sampler is not None else raw_focal_alpha
+    use_focal = args.loss == 'focal'
+    param_groups = build_optimizer_param_groups(model, args.lr, args.backbone_lr_scale)
+    optimizer = torch.optim.AdamW(param_groups, lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
+    scaler = torch.amp.GradScaler('cuda', enabled=bool(args.amp and device.type == 'cuda'))
     best_val_score = -1.0
     patience = 6
     stale = 0
@@ -364,6 +435,12 @@ def main():
         'epochs_requested': args.epochs,
         'batch_size': args.batch_size,
         'learning_rate': args.lr,
+        'backbone_lr_scale': args.backbone_lr_scale,
+        'pretrained_backbone': args.pretrained_backbone,
+        'balanced_sampler': sampler is not None,
+        'loss': args.loss,
+        'select_metric': args.select_metric,
+        'amp': bool(args.amp and device.type == 'cuda'),
         'seed': args.seed,
         'device': str(device),
         'cuda_available': torch.cuda.is_available(),
@@ -376,30 +453,57 @@ def main():
     }
     training_start = time.time()
     for epoch in range(1, args.epochs + 1):
-        train_loss, train_accuracy, train_probs, train_labels = run_epoch(model, train_loader, optimizer, device, pos_weight=pos_weight, use_focal=True)
-        val_loss, val_accuracy, val_probs, val_labels = run_epoch(model, val_loader, None, device, pos_weight=pos_weight, use_focal=True)
+        train_loss, train_accuracy, train_probs, train_labels = run_epoch(
+            model, train_loader, optimizer, device,
+            pos_weight=pos_weight, use_focal=use_focal, focal_alpha=focal_alpha,
+            scaler=scaler, use_amp=args.amp,
+        )
+        val_loss, val_accuracy, val_probs, val_labels = run_epoch(
+            model, val_loader, None, device,
+            pos_weight=pos_weight, use_focal=use_focal, focal_alpha=focal_alpha,
+            use_amp=args.amp,
+        )
         threshold, val_balanced_score = evaluate_threshold(val_labels, val_probs, metric='balanced_accuracy')
         train_metrics = classification_metrics(train_labels, train_probs)
         val_metrics = classification_metrics(val_labels, val_probs, threshold)
+        val_auc = val_metrics['auc'] if val_metrics['auc'] is not None else val_balanced_score
+        if args.select_metric == 'roc_auc':
+            selection_score = float(val_auc)
+        elif args.select_metric == 'balanced_accuracy':
+            selection_score = float(val_balanced_score)
+        else:
+            selection_score = 0.5 * (float(val_auc) + float(val_balanced_score))
         epoch_record = {
             'epoch': epoch,
-            'train_loss': train_loss,
-            'val_loss': val_loss,
+            'train_loss': round(train_loss, 4),
+            'val_loss': round(val_loss, 4),
             'train_metrics': train_metrics,
             'val_metrics': val_metrics,
             'threshold': threshold,
-            'learning_rate': optimizer.param_groups[0]['lr'],
+            'selection_score': round(selection_score, 6),
+            'learning_rate': optimizer.param_groups[-1]['lr'],
         }
         history['epochs'].append(epoch_record)
         history_path.parent.mkdir(parents=True, exist_ok=True)
         history_path.write_text(json.dumps(history, indent=2), encoding='utf-8')
         print(f'epoch={epoch:02d} train_loss={train_loss:.4f} val_loss={val_loss:.4f} train_auc={train_metrics["auc"]} val_auc={val_metrics["auc"]} train_f1={train_metrics["f1"]:.4f} val_f1={val_metrics["f1"]:.4f} val_balanced_acc={val_balanced_score:.4f} threshold={threshold:.3f}')
-        if val_balanced_score > best_val_score:
-            best_val_score = val_balanced_score
+        if selection_score > best_val_score:
+            best_val_score = selection_score
             stale = 0
             output = Path(args.output)
             output.parent.mkdir(parents=True, exist_ok=True)
-            torch.save({'model_state_dict': model.state_dict(), 'epoch': epoch, 'val_loss': val_loss, 'best_threshold': threshold}, output)
+            torch.save({
+                'model_state_dict': model.state_dict(),
+                'architecture': model.__class__.__name__,
+                'mode': args.mode,
+                'seed': args.seed,
+                'pretrained_backbone': args.pretrained_backbone,
+                'epoch': epoch,
+                'val_loss': val_loss,
+                'best_threshold': threshold,
+                'best_val_auc': val_metrics['auc'],
+                'best_val_balanced_acc': val_balanced_score,
+            }, output)
         else:
             stale += 1
             if stale >= patience:

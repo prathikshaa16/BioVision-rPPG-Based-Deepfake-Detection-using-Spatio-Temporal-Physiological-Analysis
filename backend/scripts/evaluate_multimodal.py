@@ -20,8 +20,9 @@ def main():
     parser.add_argument('--manifest', required=True)
     parser.add_argument('--checkpoint', required=True)
     parser.add_argument('--mode', choices=('full', 'visual-rppg'), default='visual-rppg')
-    parser.add_argument('--batch-size', type=int, default=8)
+    parser.add_argument('--batch-size', type=int, default=1)
     parser.add_argument('--threshold', type=float, default=0.5)
+    parser.add_argument('--use-checkpoint-threshold', action='store_true', help='Use best_threshold saved inside checkpoint metadata if present')
     parser.add_argument('--output-dir', default=None, help='Directory for metrics, ROC, confusion matrix, and predictions')
     args = parser.parse_args()
 
@@ -38,6 +39,7 @@ def main():
     state = torch.load(args.checkpoint, map_location=device, weights_only=False)
     model.load_state_dict(state.get('model_state_dict', state), strict=True)
     model.eval()
+    eval_threshold = float(state.get('best_threshold', args.threshold)) if args.use_checkpoint_threshold and isinstance(state, dict) else args.threshold
 
     probabilities = []
     labels = []
@@ -48,7 +50,7 @@ def main():
             probabilities.extend(torch.sigmoid(outputs).cpu().tolist())
             labels.extend(batch['labels'].tolist())
 
-    predictions = [int(probability >= args.threshold) for probability in probabilities]
+    predictions = [int(probability >= eval_threshold) for probability in probabilities]
     tp = sum(pred == 1 and label == 1 for pred, label in zip(predictions, labels))
     tn = sum(pred == 0 and label == 0 for pred, label in zip(predictions, labels))
     fp = sum(pred == 1 and label == 0 for pred, label in zip(predictions, labels))
@@ -64,9 +66,11 @@ def main():
     output_dir = Path(args.output_dir) if args.output_dir else Path(args.checkpoint).resolve().parent / 'evaluation'
     output_dir.mkdir(parents=True, exist_ok=True)
     with (output_dir / 'predictions.csv').open('w', encoding='utf-8') as stream:
-        stream.write('index,label,probability,prediction\n')
+        stream.write('index,source_video,label,probability,prediction\n')
         for index, (label, probability, prediction) in enumerate(zip(labels, probabilities, predictions)):
-            stream.write(f'{index},{int(label)},{probability:.8f},{prediction}\n')
+            record = dataset.records[index] if index < len(dataset.records) and isinstance(dataset.records[index], dict) else {}
+            source_video = str(record.get('source_video') or record.get('relative_video') or record.get('video') or record.get('visual', '')).replace(',', ';')
+            stream.write(f'{index},{source_video},{int(label)},{probability:.8f},{prediction}\n')
     if roc_auc is not None:
         false_positive_rate, true_positive_rate, thresholds = roc_curve(labels, probabilities)
         with (output_dir / 'roc.csv').open('w', encoding='utf-8') as stream:
@@ -79,7 +83,7 @@ def main():
         'checkpoint': str(Path(args.checkpoint).resolve()),
         'manifest': str(Path(args.manifest).resolve()),
         'mode': args.mode,
-        'threshold': args.threshold,
+        'threshold': eval_threshold,
         'samples': total,
         'tp': tp, 'tn': tn, 'fp': fp, 'fn': fn,
         'accuracy': round(accuracy, 6),

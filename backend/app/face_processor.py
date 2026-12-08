@@ -48,6 +48,18 @@ class FaceProcessor:
             probs = [0.95] * len(boxes)
             return boxes, probs
 
+    def crop_face_box(self, bgr_frame: 'np.ndarray', box: Tuple[int, int, int, int]) -> Image.Image:
+        """Crop and resize a single detected face box with configured margin."""
+        h, w = bgr_frame.shape[:2]
+        rgb = bgr_frame[:, :, ::-1]
+        pil = Image.fromarray(rgb)
+        x1, y1, x2, y2 = [int(x) for x in box]
+        x1 = max(0, x1 - FACE_MARGIN)
+        y1 = max(0, y1 - FACE_MARGIN)
+        x2 = min(w, x2 + FACE_MARGIN)
+        y2 = min(h, y2 + FACE_MARGIN)
+        return pil.crop((x1, y1, x2, y2)).resize(TARGET_FACE_SIZE)
+
     def detect_and_crop(self, bgr_frame: 'np.ndarray') -> Optional[List[Image.Image]]:
         """Detect faces in a BGR OpenCV frame and return list of cropped PIL images.
 
@@ -56,22 +68,7 @@ class FaceProcessor:
         boxes, _ = self.detect_faces(bgr_frame)
         if not boxes:
             return []
-
-        crops = []
-        w, h = bgr_frame.shape[1], bgr_frame.shape[0]
-        rgb = bgr_frame[:, :, ::-1]
-        pil = Image.fromarray(rgb)
-        for box in boxes:
-            x1, y1, x2, y2 = [int(x) for x in box]
-            # add margin
-            x1 = max(0, x1 - FACE_MARGIN)
-            y1 = max(0, y1 - FACE_MARGIN)
-            x2 = min(w, x2 + FACE_MARGIN)
-            y2 = min(h, y2 + FACE_MARGIN)
-            crop = pil.crop((x1, y1, x2, y2)).resize(TARGET_FACE_SIZE)
-            crops.append(crop)
-
-        return crops
+        return [self.crop_face_box(bgr_frame, box) for box in boxes]
 
     def preprocess_pil(self, pil_img: Image.Image):
         """Return torch tensor normalized with ImageNet mean/std shape [3,224,224]"""
