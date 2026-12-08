@@ -265,7 +265,9 @@ def _longest_valid_run(valid: List[bool]) -> Optional[Dict[str, int]]:
 def run_rppg_analysis(video_path: str, meta: Dict[str, Any], device: str = 'cpu',
                       window_seconds: float = RPPG_WINDOW_SECONDS,
                       max_frames: int = RPPG_MAX_FRAMES,
-                      min_frames: int = RPPG_MIN_FRAMES) -> Dict[str, Any]:
+                      min_frames: int = RPPG_MIN_FRAMES,
+                      face_processor: Optional[Any] = None,
+                      detect_stride: int = 1) -> Dict[str, Any]:
     """Run the full rPPG pipeline on a contiguous window of the video.
 
     The signal is extracted from the actual face boxes (MTCNN) of the actual
@@ -309,24 +311,28 @@ def run_rppg_analysis(video_path: str, meta: Dict[str, Any], device: str = 'cpu'
     indices = list(range(start_index, start_index + window_frames))
     frames = read_frames_by_indices(video_path, indices)
 
-    fp = FaceProcessor(device=device)
+    fp = face_processor if face_processor is not None else FaceProcessor(device=device)
     rgb_values: List[Optional[np.ndarray]] = []
     valid: List[bool] = []
     frames_read = 0
+    stride = max(1, int(detect_stride))
+    last_box = None
 
-    for frame in frames:
+    for idx_f, frame in enumerate(frames):
         if frame is None:
             rgb_values.append(None)
             valid.append(False)
             continue
         frames_read += 1
-        boxes, _ = fp.detect_faces(frame)
-        if not boxes:
-            rgb_values.append(None)
-            valid.append(False)
-            continue
-        largest = max(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
-        rgb = extract_roi_mean_rgb(frame, largest)
+        if idx_f % stride == 0 or last_box is None:
+            boxes, _ = fp.detect_faces(frame)
+            if not boxes:
+                last_box = None
+                rgb_values.append(None)
+                valid.append(False)
+                continue
+            last_box = max(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+        rgb = extract_roi_mean_rgb(frame, last_box)
         if rgb is None:
             rgb_values.append(None)
             valid.append(False)

@@ -27,7 +27,7 @@ from backend.app.rppg import run_rppg_analysis
 from backend.app.video_processor import sample_frame_indices, read_frames_by_indices, validate_video
 
 
-def extract_single_video(video_path: str, fp: FaceProcessor, backbone: torch.nn.Module, device: str = 'cpu', n_frames: int = 32, rppg_size: int = 240):
+def extract_single_video(video_path: str, fp: FaceProcessor, backbone: torch.nn.Module, device: str = 'cpu', n_frames: int = 32, rppg_size: int = 240, detect_stride: int = 4):
     meta = validate_video(video_path)
     total_frames = meta['frame_count']
     if total_frames < n_frames:
@@ -62,7 +62,7 @@ def extract_single_video(video_path: str, fp: FaceProcessor, backbone: torch.nn.
         visual_features = torch.flatten(feats, 1).cpu()
 
     # rPPG extraction
-    rppg_data = run_rppg_analysis(video_path, meta, device=device)
+    rppg_data = run_rppg_analysis(video_path, meta, device=device, face_processor=fp, detect_stride=detect_stride)
     signal = rppg_data.get('filtered_signal', {}).get('amplitude') if rppg_data.get('status') == 'AVAILABLE' else None
     if signal is None:
         rppg_vec = np.zeros(rppg_size, dtype=np.float32)
@@ -91,6 +91,8 @@ def main():
     parser.add_argument('--output', type=Path, required=True, help='Output .pt file for extracted records')
     parser.add_argument('--batch-size', type=int, default=32, help='Save interval')
     parser.add_argument('--max-videos', type=int, default=None, help='Limit number of videos (for testing)')
+    parser.add_argument('--resume', action='store_true', help='Resume from existing output .pt if present')
+    parser.add_argument('--detect-stride', type=int, default=4, help='Run face detector every N frames in rPPG extraction')
     args = parser.parse_args()
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -116,22 +118,43 @@ def main():
 
     results = []
     failed = []
+    seen = set()
+    if args.resume and args.output.exists():
+        existing = torch.load(args.output, map_location='cpu', weights_only=False)
+        results = list(existing.get('records', []))
+        failed = list(existing.get('failed', []))
+        seen = {r.get('video') for r in results} | {f.get('video') for f in failed}
+        print(f'Resuming from {args.output}: {len(results)} usable, {len(failed)} failed already saved.')
+
     start_time = time.time()
+    args.output.parent.mkdir(parents=True, exist_ok=True)
 
     for idx, rec in enumerate(records):
         video_path = rec['video']
+        if video_path in seen:
+            continue
         try:
-            feats = extract_single_video(video_path, fp, backbone, device=device)
+            feats = extract_single_video(video_path, fp, backbone, device=device, detect_stride=args.detect_stride)
             item = dict(rec)
             item.update(feats)
             results.append(item)
-            if (idx + 1) % 10 == 0 or idx == len(records) - 1:
-                print(f'[{idx + 1}/{len(records)}] Processed: {Path(video_path).name} (Success={len(results)}, Fail={len(failed)})')
         except Exception as e:
             failed.append({'video': video_path, 'error': str(e)})
             print(f'[{idx + 1}/{len(records)}] Failed: {Path(video_path).name} -> {e}')
-
-    args.output.parent.mkdir(parents=True, exist_ok=True)
+        if (idx + 1) % 10 == 0 or idx == len(records) - 1:
+            elapsed = max(time.time() - start_time, 1e-3)
+            rate = (idx + 1) / elapsed
+            eta_min = ((len(records) - idx - 1) / max(rate, 1e-6)) / 60.0
+            print(f'[{idx + 1}/{len(records)}] Success={len(results)} Fail={len(failed)} ({rate:.2f} vid/s, ETA={eta_min:.1f}m)')
+        if args.batch_size > 0 and (idx + 1) % args.batch_size == 0:
+            torch.save({
+                'records': results,
+                'failed': failed,
+                'total_manifest': len(records),
+                'usable': len(results),
+                'failed_count': len(failed),
+                'elapsed_seconds': round(time.time() - start_time, 2),
+            }, args.output)
     payload = {
         'records': results,
         'failed': failed,

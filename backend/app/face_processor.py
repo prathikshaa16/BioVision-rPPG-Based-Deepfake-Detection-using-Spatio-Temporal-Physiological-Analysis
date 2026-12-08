@@ -23,28 +23,60 @@ class FaceProcessor:
             self.detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
             self._use_mtcnn = False
 
-    def detect_faces(self, bgr_frame: 'np.ndarray') -> Tuple[List[Tuple[int, int, int, int]], Optional[List[float]]]:
+    def detect_faces(
+        self,
+        bgr_frame: 'np.ndarray',
+        max_det_dim: int = 640,
+    ) -> Tuple[List[Tuple[int, int, int, int]], Optional[List[float]]]:
         """Detect faces in a BGR OpenCV frame.
 
         Returns (boxes, probs) where each box is (x1, y1, x2, y2) in pixels
         (face region without margin) and probs are detection confidences.
         Returns ([], None) when no face is found.
         """
+        h, w = bgr_frame.shape[:2]
+        scale = 1.0
+        det_frame = bgr_frame
+        if max_det_dim and max(h, w) > max_det_dim:
+            scale = max_det_dim / float(max(h, w))
+            det_frame = cv2.resize(
+                bgr_frame,
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        inv_scale = 1.0 / scale
+
         if self._use_mtcnn:
-            rgb = bgr_frame[:, :, ::-1]
+            rgb = det_frame[:, :, ::-1]
             pil = Image.fromarray(rgb)
             boxes, probs = self.detector.detect(pil)
             if boxes is None or len(boxes) == 0:
                 return [], None
-            int_boxes = [tuple(int(x) for x in box) for box in boxes]
+            int_boxes = [
+                (
+                    max(0, int(round(box[0] * inv_scale))),
+                    max(0, int(round(box[1] * inv_scale))),
+                    min(w, int(round(box[2] * inv_scale))),
+                    min(h, int(round(box[3] * inv_scale))),
+                )
+                for box in boxes
+            ]
             prob_list = [float(p) for p in probs] if probs is not None else None
             return int_boxes, prob_list
         else:
-            gray = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
+            gray = cv2.cvtColor(det_frame, cv2.COLOR_BGR2GRAY)
             faces = self.detector.detectMultiScale(gray, scaleFactor=1.2, minNeighbors=4, minSize=(30, 30))
             if len(faces) == 0:
                 return [], None
-            boxes = [(int(x), int(y), int(x + w), int(y + h)) for (x, y, w, h) in faces]
+            boxes = [
+                (
+                    max(0, int(round(x * inv_scale))),
+                    max(0, int(round(y * inv_scale))),
+                    min(w, int(round((x + fw) * inv_scale))),
+                    min(h, int(round((y + fh) * inv_scale))),
+                )
+                for (x, y, fw, fh) in faces
+            ]
             probs = [0.95] * len(boxes)
             return boxes, probs
 
