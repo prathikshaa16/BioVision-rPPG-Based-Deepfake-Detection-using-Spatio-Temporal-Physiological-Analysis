@@ -40,7 +40,7 @@ from sklearn.metrics import (
 )
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
-from backend.app.multimodal_model import build_cached_biovision_visual_rppg_model
+from backend.app.multimodal_model import BioVisionMultiHarmonic
 
 
 class AugmentedCachedDataset(Dataset):
@@ -163,6 +163,14 @@ class QualityGatedFusionModel(nn.Module):
         return self.classifier(fused).squeeze(1)
 
 
+def build_training_model(model_kind: str) -> nn.Module:
+    if model_kind == 'quality-gated':
+        return QualityGatedFusionModel()
+    if model_kind == 'multi-harmonic':
+        return BioVisionMultiHarmonic()
+    raise ValueError(f'Unsupported cached model kind: {model_kind}')
+
+
 def compute_comprehensive_metrics(labels: np.ndarray, probabilities: np.ndarray, threshold: float = 0.5) -> Dict[str, float]:
     predictions = (probabilities >= threshold).astype(np.int64)
     tn, fp, fn, tp = confusion_matrix(labels, predictions, labels=[0, 1]).ravel()
@@ -256,10 +264,16 @@ def run_eval_epoch(model, loader, device):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Train Advanced BioVision with Anti-Overfitting and Balanced Sampling')
+    parser = argparse.ArgumentParser(description='Train a cached-feature BioVision model')
     parser.add_argument('--train', type=Path, required=True, help='Train records (.pt)')
     parser.add_argument('--val', type=Path, required=True, help='Val records (.pt)')
     parser.add_argument('--output', type=Path, required=True, help='Output model checkpoint (.pt)')
+    parser.add_argument(
+        '--model-kind',
+        choices=('quality-gated', 'multi-harmonic'),
+        default='quality-gated',
+        help='Cached-feature architecture to train',
+    )
     parser.add_argument('--history', type=Path, default=None, help='History log path (.json)')
     parser.add_argument('--epochs', type=int, default=30, help='Max epochs')
     parser.add_argument('--batch-size', type=int, default=16, help='Batch size')
@@ -294,13 +308,14 @@ def main():
     val_counts = np.bincount(val_dataset.labels, minlength=2)
     print(f'Val samples  : {len(val_dataset)} (REAL={val_counts[0]}, FAKE={val_counts[1]})')
 
-    model = QualityGatedFusionModel().to(device)
+    model = build_training_model(args.model_kind).to(device)
+    architecture = type(model).__name__
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
 
     history_path = args.history or args.output.with_suffix('.history.json')
     history = {
-        'model_architecture': 'QualityGatedBioVision',
+        'model_architecture': architecture,
         'train_file': str(args.train.resolve()),
         'val_file': str(args.val.resolve()),
         'seed': args.seed,
@@ -367,7 +382,9 @@ def main():
 
             args.output.parent.mkdir(parents=True, exist_ok=True)
             torch.save({
+                'architecture': architecture,
                 'model_state_dict': model.state_dict(),
+                'seed': args.seed,
                 'epoch': epoch,
                 'best_val_auc': best_auc,
                 'best_val_bal_acc': best_bal_acc,

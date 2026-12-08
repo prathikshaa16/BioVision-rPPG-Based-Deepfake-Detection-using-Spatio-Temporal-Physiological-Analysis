@@ -60,13 +60,19 @@ def read_frames_by_indices(path: str, indices: List[int]) -> List[Any]:
     if not cap.isOpened():
         raise ValueError('Cannot open video file for reading frames')
 
-    for idx in indices:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
-        ret, frame = cap.read()
-        if not ret or frame is None:
-            frames.append(None)
-        else:
-            frames.append(frame)
+    if indices and indices[0] >= 0 and all(
+        int(index) == int(indices[0]) + offset for offset, index in enumerate(indices)
+    ):
+        # Contiguous rPPG windows should decode sequentially after one seek.
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(indices[0]))
+        for _ in indices:
+            ret, frame = cap.read()
+            frames.append(frame if ret and frame is not None else None)
+    else:
+        for idx in indices:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+            ret, frame = cap.read()
+            frames.append(frame if ret and frame is not None else None)
 
     cap.release()
     return frames

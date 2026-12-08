@@ -12,8 +12,15 @@ from PIL import Image
 
 from backend.app.face_processor import FaceProcessor
 from backend.app.multimodal_model import (
+    BioVisionEnsemble,
+    BioVisionMultiHarmonic,
     BioVisionMultimodalModel,
     BioVisionVisualRppgModel,
+)
+from backend.scripts.ensemble_multiharmonic import build_ensemble
+from backend.scripts.train_advanced_biovision import (
+    QualityGatedFusionModel,
+    build_training_model,
 )
 from backend.scripts.train_multimodal import (
     build_balanced_sampler,
@@ -22,7 +29,11 @@ from backend.scripts.train_multimodal import (
     compute_class_stats,
     FeatureManifest,
 )
-from backend.scripts.evaluate_multimodal import CachedFeatureManifest, infer_model_kind
+from backend.scripts.evaluate_multimodal import (
+    CachedFeatureManifest,
+    infer_model_kind,
+    load_evaluation_model,
+)
 from backend.scripts.extract_multimodal_features import extract_record
 
 
@@ -220,6 +231,64 @@ class TestMultimodalPaddingInvariance(unittest.TestCase):
         self.assertEqual(sample['labels'].item(), 1.0)
         self.assertEqual(infer_model_kind({'architecture': 'BioVisionMultiHarmonic'}, 'auto'), 'multi-harmonic')
         self.assertEqual(infer_model_kind({'model_states': [{}]}, 'auto'), 'ensemble')
+
+
+class TestCachedTrainerModels(unittest.TestCase):
+    def test_builds_both_cached_architectures(self):
+        visual = torch.zeros(2, 32, 1792)
+        rppg = torch.zeros(2, 240)
+
+        for model_kind, expected_type in (
+            ('quality-gated', QualityGatedFusionModel),
+            ('multi-harmonic', BioVisionMultiHarmonic),
+        ):
+            model = build_training_model(model_kind).eval()
+            with torch.inference_mode():
+                logits = model(visual, rppg)
+
+            self.assertIsInstance(model, expected_type)
+            self.assertEqual(tuple(logits.shape), (2,))
+
+    def test_builds_loadable_validation_calibrated_ensemble(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            temporary_path = Path(temporary_dir)
+            validation_path = temporary_path / 'val.pt'
+            checkpoint_paths = [
+                temporary_path / f'seed{seed}.pt'
+                for seed in (42, 101)
+            ]
+            torch.save({
+                'records': [
+                    {
+                        'visual_features': torch.randn(32, 1792),
+                        'rppg': torch.zeros(240),
+                        'label': label,
+                    }
+                    for label in (0, 1, 0, 1)
+                ]
+            }, validation_path)
+            for seed, checkpoint_path in zip((42, 101), checkpoint_paths):
+                model = BioVisionMultiHarmonic()
+                torch.save({
+                    'architecture': 'BioVisionMultiHarmonic',
+                    'seed': seed,
+                    'model_state_dict': model.state_dict(),
+                }, checkpoint_path)
+
+            output_path = temporary_path / 'ensemble.pt'
+            ensemble_checkpoint = build_ensemble(
+                checkpoint_paths,
+                validation_path,
+                output_path,
+                batch_size=2,
+            )
+            loaded_checkpoint = torch.load(output_path, map_location='cpu', weights_only=False)
+            model = load_evaluation_model(loaded_checkpoint, 'ensemble', 'visual-rppg')
+
+        self.assertIsInstance(model, BioVisionEnsemble)
+        self.assertEqual(ensemble_checkpoint['seeds'], [42, 101])
+        self.assertGreaterEqual(ensemble_checkpoint['optimal_threshold'], 0.1)
+        self.assertLessEqual(ensemble_checkpoint['optimal_threshold'], 0.9)
 
 
 if __name__ == '__main__':

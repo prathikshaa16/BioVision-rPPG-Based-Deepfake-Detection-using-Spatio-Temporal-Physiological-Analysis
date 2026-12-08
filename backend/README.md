@@ -28,3 +28,22 @@ The extractor uses MTCNN when `facenet-pytorch` is installed and otherwise
 falls back to OpenCV Haar detection. Record the detector used with any reported
 benchmark. JPEG mode still requires enough RAM/VRAM for the selected training
 batch; lower `--batch-size` if needed.
+
+## Cached-feature model training
+
+The cached-feature trainer supports both the quality-gated and multi-harmonic
+architectures. Each checkpoint includes its architecture name, seed, and
+validation-calibrated threshold, so the evaluator's
+`--use-checkpoint-threshold` option can load it without manually selecting the
+model kind.
+
+Train the three multi-harmonic seeds independently, using distinct checkpoint
+paths. Then create a soft-voting ensemble whose threshold is calibrated only
+on the validation split:
+
+```
+python -m backend.scripts.train_advanced_biovision --train data/cache/unified_train.pt --val data/cache/unified_val.pt --model-kind multi-harmonic --seed 42 --output backend/models/biovision_multiharmonic_seed42.pt
+python -m backend.scripts.train_advanced_biovision --train data/cache/unified_train.pt --val data/cache/unified_val.pt --model-kind multi-harmonic --seed 101 --output backend/models/biovision_multiharmonic_seed101.pt
+python -m backend.scripts.train_advanced_biovision --train data/cache/unified_train.pt --val data/cache/unified_val.pt --model-kind multi-harmonic --seed 777 --output backend/models/biovision_multiharmonic_seed777.pt
+python -m backend.scripts.ensemble_multiharmonic --checkpoint backend/models/biovision_multiharmonic_seed42.pt --checkpoint backend/models/biovision_multiharmonic_seed101.pt --checkpoint backend/models/biovision_multiharmonic_seed777.pt --val data/cache/unified_val.pt --output backend/models/biovision_multiharmonic_ensemble.pt
+```
