@@ -318,6 +318,14 @@ def run_rppg_analysis(video_path: str, meta: Dict[str, Any], device: str = 'cpu'
     stride = max(1, int(detect_stride))
     last_box = None
 
+    detection_indices = []
+    detection_frames = []
+    for idx_f, frame in enumerate(frames):
+        if frame is not None and idx_f % stride == 0:
+            detection_indices.append(idx_f)
+            detection_frames.append(frame)
+    batched_detections = dict(zip(detection_indices, fp.detect_faces_batch(detection_frames)))
+
     for idx_f, frame in enumerate(frames):
         if frame is None:
             rgb_values.append(None)
@@ -325,7 +333,8 @@ def run_rppg_analysis(video_path: str, meta: Dict[str, Any], device: str = 'cpu'
             continue
         frames_read += 1
         if idx_f % stride == 0 or last_box is None:
-            boxes, _ = fp.detect_faces(frame)
+            detection = batched_detections.get(idx_f)
+            boxes, _ = detection if detection is not None else fp.detect_faces(frame)
             if not boxes:
                 last_box = None
                 rgb_values.append(None)

@@ -211,6 +211,29 @@ class TestMultimodalPaddingInvariance(unittest.TestCase):
         self.assertEqual(fp.detector.detectMultiScale.call_args.kwargs['minSize'], (10, 10))
         self.assertEqual(boxes, [(30, 60, 120, 180)])
 
+    def test_mtcnn_batch_detection_preserves_original_frame_coordinates(self):
+        fp = FaceProcessor(device='cpu')
+        fp._use_mtcnn = True
+        fp.detector = Mock()
+        fp.detector.detect.return_value = (
+            [
+                np.asarray([[10.0, 20.0, 40.0, 60.0]]),
+                np.asarray([[10.0, 20.0, 40.0, 60.0]]),
+            ],
+            [np.asarray([0.9]), np.asarray([0.8])],
+        )
+        frames = [
+            np.zeros((1080, 1920, 3), dtype=np.uint8),
+            np.zeros((720, 1280, 3), dtype=np.uint8),
+        ]
+
+        detections = fp.detect_faces_batch(frames)
+
+        self.assertEqual(len(fp.detector.detect.call_args.args[0]), 2)
+        self.assertEqual([image.size for image in fp.detector.detect.call_args.args[0]], [(640, 360), (640, 360)])
+        self.assertEqual(detections[0], ([(30, 60, 120, 180)], [0.9]))
+        self.assertEqual(detections[1], ([(20, 40, 80, 120)], [0.8]))
+
     def test_cached_evaluation_manifest_validates_single_video_features(self):
         with tempfile.TemporaryDirectory() as temporary_dir:
             cache_path = Path(temporary_dir) / 'test.pt'

@@ -86,6 +86,65 @@ class FaceProcessor:
             probs = [0.95] * len(boxes)
             return boxes, probs
 
+    def detect_faces_batch(
+        self,
+        bgr_frames: List['np.ndarray'],
+        max_det_dim: int = 640,
+    ) -> List[Tuple[List[Tuple[int, int, int, int]], Optional[List[float]]]]:
+        """Detect faces in chunks to amortize MTCNN overhead across frames."""
+        if not bgr_frames:
+            return []
+        if not self._use_mtcnn:
+            return [self.detect_faces(frame, max_det_dim=max_det_dim) for frame in bgr_frames]
+
+        prepared = []
+        for frame in bgr_frames:
+            h, w = frame.shape[:2]
+            scale = min(1.0, max_det_dim / float(max(h, w))) if max_det_dim else 1.0
+            det_frame = (
+                cv2.resize(
+                    frame,
+                    (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+                if scale < 1.0
+                else frame
+            )
+            prepared.append((det_frame, 1.0 / scale, w, h))
+
+        results = []
+        for start in range(0, len(prepared), 16):
+            chunk = prepared[start:start + 16]
+            images = [Image.fromarray(frame[:, :, ::-1]) for frame, _, _, _ in chunk]
+            boxes_batch, probs_batch = self.detector.detect(images)
+            if boxes_batch is None:
+                boxes_batch = [None] * len(chunk)
+            elif len(chunk) == 1 and isinstance(boxes_batch, np.ndarray):
+                boxes_batch = [boxes_batch]
+            if probs_batch is None:
+                probs_batch = [None] * len(chunk)
+            elif len(chunk) == 1 and isinstance(probs_batch, np.ndarray):
+                probs_batch = [probs_batch]
+            if len(boxes_batch) != len(chunk) or len(probs_batch) != len(chunk):
+                raise RuntimeError('MTCNN returned a result count that does not match the input batch')
+
+            for (_, inv_scale, w, h), boxes, probs in zip(chunk, boxes_batch, probs_batch):
+                if boxes is None or len(boxes) == 0:
+                    results.append(([], None))
+                    continue
+                int_boxes = [
+                    (
+                        max(0, int(round(box[0] * inv_scale))),
+                        max(0, int(round(box[1] * inv_scale))),
+                        min(w, int(round(box[2] * inv_scale))),
+                        min(h, int(round(box[3] * inv_scale))),
+                    )
+                    for box in boxes
+                ]
+                prob_list = [float(prob) for prob in probs] if probs is not None else None
+                results.append((int_boxes, prob_list))
+        return results
+
     def crop_face_box(self, bgr_frame: 'np.ndarray', box: Tuple[int, int, int, int]) -> Image.Image:
         """Crop and resize a single detected face box with configured margin."""
         h, w = bgr_frame.shape[:2]

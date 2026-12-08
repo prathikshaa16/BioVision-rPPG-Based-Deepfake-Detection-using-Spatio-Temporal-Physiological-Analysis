@@ -36,13 +36,11 @@ def extract_single_video(video_path: str, fp: FaceProcessor, backbone: torch.nn.
     indices = sample_frame_indices(total_frames, n_samples=n_frames)
     frames = read_frames_by_indices(video_path, indices)
 
+    sampled_frames = [frame for frame in frames if frame is not None]
     face_crops = []
-    for f in frames:
-        if f is None:
-            continue
-        crops = fp.detect_and_crop(f)
-        if crops:
-            face_crops.append(crops[0])
+    for frame, (boxes, _) in zip(sampled_frames, fp.detect_faces_batch(sampled_frames)):
+        if boxes:
+            face_crops.append(fp.crop_face_box(frame, boxes[0]))
 
     if not face_crops:
         raise ValueError('NO_FACE_DETECTED')
